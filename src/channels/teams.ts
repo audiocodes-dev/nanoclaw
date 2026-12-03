@@ -2,13 +2,17 @@
  * Microsoft Teams channel adapter (v2) — uses Chat SDK bridge.
  * Self-registers on import.
  */
+import path from 'path';
+
 import { createTeamsAdapter } from '@chat-adapter/teams';
 
+import { DATA_DIR } from '../config.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import type { ChannelDefaults } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { installTeamsFiles, parseSitesConfig } from './teams-files.js';
 
 /*
  * Thread replies in Teams 1:1 (personal) chats.
@@ -202,7 +206,14 @@ const TEAMS_DEFAULTS: ChannelDefaults = {
 
 registerChannelAdapter('teams', {
   factory: () => {
-    const env = readEnvFile(['TEAMS_APP_ID', 'TEAMS_APP_PASSWORD', 'TEAMS_APP_TENANT_ID', 'TEAMS_APP_TYPE']);
+    const env = readEnvFile([
+      'TEAMS_APP_ID',
+      'TEAMS_APP_PASSWORD',
+      'TEAMS_APP_TENANT_ID',
+      'TEAMS_APP_TYPE',
+      'TEAMS_FILES_SITES',
+      'TEAMS_FILES_FOLDER',
+    ]);
     if (!env.TEAMS_APP_ID) return null;
     const teamsAdapter = createTeamsAdapter({
       appId: env.TEAMS_APP_ID,
@@ -211,6 +222,11 @@ registerChannelAdapter('teams', {
       appTenantId: env.TEAMS_APP_TENANT_ID || undefined,
     });
     installTeamsDmThreads(teamsAdapter);
+    installTeamsFiles(teamsAdapter, {
+      sites: parseSitesConfig(env.TEAMS_FILES_SITES),
+      folder: env.TEAMS_FILES_FOLDER || 'Bot files',
+      pendingDir: path.join(DATA_DIR, 'teams-file-consent'),
+    });
     return createChatSdkBridge({
       adapter: teamsAdapter,
       concurrency: 'concurrent',
