@@ -4,6 +4,8 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  attachmentPlaceholderIds,
+  driveRelativePath,
   installTeamsFiles,
   parseSitesConfig,
   sharePointSafeName,
@@ -39,6 +41,7 @@ function fakeAdapter() {
     getGraphContext: vi.fn(async (base: string) =>
       base === '19:abc@thread.tacv2' ? { teamId: TEAM.toUpperCase(), channelId: base } : null,
     ),
+    async handleMessageActivity() {},
     async filesToAttachments(files: any[]) {
       return files.map((f) => ({ contentType: f.mimeType, contentUrl: 'data:inline', name: f.filename }));
     },
@@ -284,5 +287,145 @@ describe('1:1 file consent', () => {
     sweepPending(pendingDir);
     expect(fs.existsSync(old)).toBe(false);
     expect(fs.existsSync(fresh)).toBe(true);
+  });
+});
+
+describe('inbound channel files', () => {
+  const DRIVE = 'https://contoso.sharepoint.com/sites/LiveHubProd/Shared%20Documents';
+  const FILE_URL = 'https://contoso.sharepoint.com/sites/LiveHubProd/Shared Documents/Troubleshooting/test.csv';
+  const DOWNLOAD = 'https://contoso.sharepoint.com/sites/LiveHubProd/_layouts/15/download.aspx?UniqueId=x&tempauth=t';
+
+  function channelActivity(overrides: Record<string, any> = {}) {
+    return {
+      type: 'message',
+      id: '1797279260901',
+      conversation: { conversationType: 'channel', id: '19:abc@thread.tacv2;messageid=1797278957841' },
+      channelData: { team: { aadGroupId: TEAM.toUpperCase() }, channel: { id: '19:abc@thread.tacv2' } },
+      attachments: [{ contentType: 'text/html', content: '<p>@bot</p><attachment id="att-1"></attachment>' }],
+      ...overrides,
+    };
+  }
+
+  function graph(routes: Record<string, any>) {
+    return vi.fn(async (url: string) => {
+      const path = decodeURIComponent(url.replace('https://graph.microsoft.com/v1.0', ''));
+      for (const [prefix, body] of Object.entries(routes)) {
+        if (path.startsWith(prefix))
+          return typeof body === 'number' ? new Response('{}', { status: body }) : Response.json(body);
+      }
+      return new Response('{}', { status: 404 });
+    });
+  }
+
+  function install(fetchImpl: any) {
+    const { adapter } = fakeAdapter();
+    const seen: any[] = [];
+    adapter.handleMessageActivity = vi.fn(async (ctx: any) => {
+      seen.push(ctx.activity.attachments);
+    });
+    installTeamsFiles(adapter, {
+      sites: parseSitesConfig(`${TEAM}=${SITE}`),
+      folder: 'Bot files',
+      pendingDir,
+      fetchImpl,
+    });
+    return { adapter, seen };
+  }
+
+  const message = {
+    attachments: [
+      { id: 'att-1', contentType: 'reference', contentUrl: FILE_URL, name: 'test.csv' },
+      { id: 'other', contentType: 'reference', contentUrl: FILE_URL, name: 'not-in-this-message.csv' },
+    ],
+  };
+
+  it('finds the attachment placeholders in the HTML body', () => {
+    expect(attachmentPlaceholderIds(channelActivity())).toEqual(['att-1']);
+    expect(attachmentPlaceholderIds({ attachments: [{ contentType: 'text/html', content: '<p>hi</p>' }] })).toEqual([]);
+  });
+
+  it("maps a file URL to its path in the site's library, and nothing outside it", () => {
+    expect(driveRelativePath(FILE_URL, DRIVE)).toBe('Troubleshooting/test.csv');
+    expect(driveRelativePath(FILE_URL.replace('LiveHubProd', 'Other'), DRIVE)).toBeNull();
+    expect(driveRelativePath('https://evil.example/sites/LiveHubProd/Shared Documents/x.csv', DRIVE)).toBeNull();
+    expect(driveRelativePath(`${DRIVE}/a/../../x.csv`, DRIVE)).toBeNull();
+  });
+
+  it('adds a reply file as a pre-authorized download attachment', async () => {
+    const fetchImpl = graph({
+      [`/teams/${TEAM}/channels/19:abc@thread.tacv2/messages/1797278957841/replies/1797279260901`]: message,
+      [`/sites/${SITE}/drive?`]: { webUrl: DRIVE },
+      [`/sites/${SITE}/drive/root:/Troubleshooting/test.csv`]: { size: 27, '@microsoft.graph.downloadUrl': DOWNLOAD },
+    });
+    const { adapter, seen } = install(fetchImpl);
+
+    await adapter.handleMessageActivity({ activity: channelActivity() });
+
+    expect(seen[0]).toHaveLength(2);
+    expect(seen[0][1]).toEqual({
+      contentType: 'application/vnd.microsoft.teams.file.download.info',
+      name: 'test.csv',
+      content: { downloadUrl: DOWNLOAD, fileType: 'csv' },
+    });
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer graph-token');
+  });
+
+  it('looks up a top-level post as a message, not a reply', async () => {
+    const fetchImpl = graph({
+      [`/teams/${TEAM}/channels/19:abc@thread.tacv2/messages/1797279260901`]: message,
+      [`/sites/${SITE}/drive?`]: { webUrl: DRIVE },
+      [`/sites/${SITE}/drive/root:/Troubleshooting/test.csv`]: { size: 27, '@microsoft.graph.downloadUrl': DOWNLOAD },
+    });
+    const { adapter, seen } = install(fetchImpl);
+
+    await adapter.handleMessageActivity({
+      activity: channelActivity({
+        conversation: { conversationType: 'channel', id: '19:abc@thread.tacv2;messageid=1797279260901' },
+      }),
+    });
+
+    expect(seen[0][1].content.downloadUrl).toBe(DOWNLOAD);
+  });
+
+  it('passes a too-large file by name only', async () => {
+    const fetchImpl = graph({
+      [`/teams/${TEAM}/channels/`]: message,
+      [`/sites/${SITE}/drive?`]: { webUrl: DRIVE },
+      [`/sites/${SITE}/drive/root:/`]: { size: 30 * 1024 * 1024, '@microsoft.graph.downloadUrl': DOWNLOAD },
+    });
+    const { adapter, seen } = install(fetchImpl);
+
+    await adapter.handleMessageActivity({ activity: channelActivity() });
+
+    expect(seen[0][1]).toEqual({
+      contentType: 'application/vnd.microsoft.teams.file.download.info',
+      name: 'test.csv',
+      content: { fileType: 'csv' },
+    });
+  });
+
+  it('delivers the message unchanged when Graph refuses the lookup', async () => {
+    const fetchImpl = graph({ [`/teams/`]: 403 });
+    const { adapter, seen } = install(fetchImpl);
+
+    await adapter.handleMessageActivity({ activity: channelActivity() });
+
+    expect(seen[0]).toHaveLength(1);
+  });
+
+  it('leaves DMs and messages without placeholders alone', async () => {
+    const fetchImpl = graph({});
+    const { adapter, seen } = install(fetchImpl);
+
+    await adapter.handleMessageActivity({
+      activity: channelActivity({ conversation: { conversationType: 'personal', id: 'a:1' } }),
+    });
+    await adapter.handleMessageActivity({
+      activity: channelActivity({ attachments: [{ contentType: 'text/html', content: '<p>hi</p>' }] }),
+    });
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(2);
   });
 });

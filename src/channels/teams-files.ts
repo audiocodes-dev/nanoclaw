@@ -29,6 +29,11 @@ import { log } from '../log.js';
 
 const FILE_INFO = 'application/vnd.microsoft.teams.card.file.info';
 const FILE_CONSENT = 'application/vnd.microsoft.teams.card.file.consent';
+const FILE_DOWNLOAD_INFO = 'application/vnd.microsoft.teams.file.download.info';
+/** Inbound channel files bigger than this reach the agent by name only (the adapter downloads at most 25 MB). */
+const MAX_INBOUND_BYTES = 25 * 1024 * 1024;
+/** Graph lookups for one inbound message; past this the message goes on without its files. */
+const INBOUND_LOOKUP_TIMEOUT_MS = 10_000;
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 /** Graph's single-request upload limit. */
 const MAX_SIMPLE_UPLOAD_BYTES = 250 * 1024 * 1024;
@@ -112,6 +117,50 @@ async function toBuffer(data: FileUpload['data']): Promise<Buffer> {
   if (data instanceof ArrayBuffer) return Buffer.from(data);
   if (data instanceof Uint8Array) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   return Buffer.from(await data.arrayBuffer());
+}
+
+/**
+ * The `<attachment id="…">` placeholders in a channel message's HTML body.
+ * Teams sends a bot only these for a file posted in a channel; the file
+ * itself is listed on the message in Graph.
+ */
+export function attachmentPlaceholderIds(activity: any): string[] {
+  const ids = new Set<string>();
+  for (const att of activity?.attachments ?? []) {
+    if (att?.contentType !== 'text/html' || typeof att.content !== 'string') continue;
+    for (const match of att.content.matchAll(/<attachment\s+id="([^"]+)"/g)) ids.add(match[1]);
+  }
+  return [...ids];
+}
+
+/**
+ * The path of a SharePoint file inside a document library, given the
+ * library's web URL; null when the file is not in that library.
+ */
+export function driveRelativePath(fileUrl: string, driveWebUrl: string): string | null {
+  let file: URL;
+  let drive: URL;
+  try {
+    file = new URL(fileUrl);
+    drive = new URL(driveWebUrl);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- an unparsable URL is simply not in the library
+  } catch {
+    return null;
+  }
+  if (file.origin.toLowerCase() !== drive.origin.toLowerCase()) return null;
+  const decode = (p: string): string => {
+    try {
+      return decodeURIComponent(p);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- a malformed escape is compared as written
+    } catch {
+      return p;
+    }
+  };
+  const filePath = decode(file.pathname);
+  const drivePath = decode(drive.pathname).replace(/\/+$/, '');
+  if (!filePath.toLowerCase().startsWith(drivePath.toLowerCase() + '/')) return null;
+  const rest = filePath.slice(drivePath.length + 1);
+  return rest && !rest.split('/').includes('..') ? rest : null;
 }
 
 function baseConversationId(id: string): string {
@@ -265,6 +314,103 @@ export function installTeamsFiles(teamsAdapter: any, options: TeamsFilesOptions)
       return origPostMessage(threadId, { ...message, markdown, files: images });
     }
   };
+
+  // ── Inbound channel files ──────────────────────────────────────────────
+  //
+  // For a file posted in a team channel, Teams sends the bot only an
+  // `<attachment id>` placeholder in the HTML body. The file is listed on
+  // the message in Graph (needs the ChannelMessage.Read.Group RSC grant), as
+  // a SharePoint URL in the team's site. SharePoint refuses a client-secret
+  // token for a direct download, so the file is resolved through Graph to a
+  // driveItem, whose short-lived pre-authorized download URL is added to the
+  // activity as a file.download.info attachment, the form a 1:1 file takes.
+  // The adapter then downloads it like any other attachment.
+
+  const driveUrls = new Map<string, string>();
+
+  async function graphGet(url: string, signal: AbortSignal): Promise<any> {
+    const res = await doFetch(url, { headers: { Authorization: `Bearer ${await graphToken()}` }, signal });
+    if (!res.ok) throw new Error(`GET ${url.slice(GRAPH.length)}: ${await graphError(res)}`);
+    return res.json();
+  }
+
+  async function driveWebUrl(siteId: string, signal: AbortSignal): Promise<string> {
+    const cached = driveUrls.get(siteId);
+    if (cached) return cached;
+    const drive = await graphGet(`${GRAPH}/sites/${encodeURIComponent(siteId)}/drive?$select=webUrl`, signal);
+    if (typeof drive?.webUrl !== 'string') throw new Error(`site ${siteId} has no document library URL`);
+    driveUrls.set(siteId, drive.webUrl);
+    return drive.webUrl;
+  }
+
+  async function channelFileAttachments(activity: any, ids: string[], signal: AbortSignal): Promise<any[]> {
+    const teamId = String(activity.channelData?.team?.aadGroupId ?? '').toLowerCase();
+    const channelId = activity.channelData?.channel?.id;
+    const messageId = activity.id;
+    if (!teamId || typeof channelId !== 'string' || typeof messageId !== 'string') {
+      throw new Error('channel message without team, channel or message id');
+    }
+    const root = /;messageid=(\d+)$/.exec(String(activity.conversation?.id ?? ''))?.[1];
+    const base = `${GRAPH}/teams/${encodeURIComponent(teamId)}/channels/${encodeURIComponent(channelId)}/messages`;
+    const url =
+      root && root !== messageId
+        ? `${base}/${encodeURIComponent(root)}/replies/${encodeURIComponent(messageId)}`
+        : `${base}/${encodeURIComponent(messageId)}`;
+    const message = await graphGet(url, signal);
+    const siteId = options.sites.get(teamId);
+    const out: any[] = [];
+    for (const att of message?.attachments ?? []) {
+      if (att?.contentType !== 'reference' || !ids.includes(att.id) || typeof att.contentUrl !== 'string') continue;
+      const name = typeof att.name === 'string' && att.name ? att.name : 'file';
+      const nameOnly = { contentType: FILE_DOWNLOAD_INFO, name, content: { fileType: fileType(name) } };
+      if (!siteId) {
+        log.warn('Teams channel file: no SharePoint site is set for this team (TEAMS_FILES_SITES)', { teamId, name });
+        out.push(nameOnly);
+        continue;
+      }
+      const relative = driveRelativePath(att.contentUrl, await driveWebUrl(siteId, signal));
+      if (!relative) {
+        log.warn("Teams channel file is outside the team site's library; not downloading", { teamId, name });
+        out.push(nameOnly);
+        continue;
+      }
+      const itemPath = relative.split('/').map(encodeURIComponent).join('/');
+      const item = await graphGet(`${GRAPH}/sites/${encodeURIComponent(siteId)}/drive/root:/${itemPath}`, signal);
+      const downloadUrl = item?.['@microsoft.graph.downloadUrl'];
+      if (typeof downloadUrl !== 'string' || (typeof item.size === 'number' && item.size > MAX_INBOUND_BYTES)) {
+        log.warn('Teams channel file not downloaded (too large or no download URL)', { name, size: item?.size });
+        out.push(nameOnly);
+        continue;
+      }
+      out.push({ contentType: FILE_DOWNLOAD_INFO, name, content: { downloadUrl, fileType: fileType(name) } });
+    }
+    return out;
+  }
+
+  // Runs only for activities the Teams SDK has authenticated.
+  const origHandleMessageActivity = teamsAdapter.handleMessageActivity?.bind(teamsAdapter);
+  if (typeof origHandleMessageActivity === 'function') {
+    teamsAdapter.handleMessageActivity = async (ctx: any) => {
+      const activity = ctx?.activity;
+      const ids = activity?.conversation?.conversationType === 'channel' ? attachmentPlaceholderIds(activity) : [];
+      if (ids.length > 0) {
+        try {
+          const files = await channelFileAttachments(activity, ids, AbortSignal.timeout(INBOUND_LOOKUP_TIMEOUT_MS));
+          activity.attachments = [...(activity.attachments ?? []), ...files];
+          log.info('Teams channel files resolved', { count: files.length, placeholders: ids.length });
+          // eslint-disable-next-line no-catch-all/no-catch-all -- a failed lookup costs the files, never the message
+        } catch (err) {
+          const hint = /HTTP 40[13]/.test(String((err as Error)?.message))
+            ? ' Reading channel messages needs the ChannelMessage.Read.Group RSC grant (full app package).'
+            : '';
+          log.warn(`Teams channel file lookup failed; the message goes on without its files.${hint}`, { err });
+        }
+      }
+      return origHandleMessageActivity(ctx);
+    };
+  } else {
+    log.warn('Teams files: adapter has no handleMessageActivity; channel files will not reach the agent');
+  }
 
   function readPending(id: unknown): { dir: string; meta: PendingMeta } | null {
     if (typeof id !== 'string' || !UUID.test(id)) return null;
