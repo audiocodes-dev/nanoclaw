@@ -120,20 +120,6 @@ async function toBuffer(data: FileUpload['data']): Promise<Buffer> {
 }
 
 /**
- * The `<attachment id="…">` placeholders in a channel message's HTML body.
- * Teams sends a bot only these for a file posted in a channel; the file
- * itself is listed on the message in Graph.
- */
-export function attachmentPlaceholderIds(activity: any): string[] {
-  const ids = new Set<string>();
-  for (const att of activity?.attachments ?? []) {
-    if (att?.contentType !== 'text/html' || typeof att.content !== 'string') continue;
-    for (const match of att.content.matchAll(/<attachment\s+id="([^"]+)"/g)) ids.add(match[1]);
-  }
-  return [...ids];
-}
-
-/**
  * The path of a SharePoint file inside a document library, given the
  * library's web URL; null when the file is not in that library.
  */
@@ -317,10 +303,10 @@ export function installTeamsFiles(teamsAdapter: any, options: TeamsFilesOptions)
 
   // ── Inbound channel files ──────────────────────────────────────────────
   //
-  // For a file posted in a team channel, Teams sends the bot only an
-  // `<attachment id>` placeholder in the HTML body. The file is listed on
-  // the message in Graph (needs the ChannelMessage.Read.Group RSC grant), as
-  // a SharePoint URL in the team's site. SharePoint refuses a client-secret
+  // A file posted in a team channel never reaches the bot: the activity
+  // carries the text alone, with no trace of the file. So every channel
+  // message is looked up in Graph (needs the ChannelMessage.Read.Group RSC
+  // grant), where its files are listed as SharePoint URLs in the team's site. SharePoint refuses a client-secret
   // token for a direct download, so the file is resolved through Graph to a
   // driveItem, whose short-lived pre-authorized download URL is added to the
   // activity as a file.download.info attachment, the form a 1:1 file takes.
@@ -343,7 +329,7 @@ export function installTeamsFiles(teamsAdapter: any, options: TeamsFilesOptions)
     return drive.webUrl;
   }
 
-  async function channelFileAttachments(activity: any, ids: string[], signal: AbortSignal): Promise<any[]> {
+  async function channelFileAttachments(activity: any, signal: AbortSignal): Promise<any[]> {
     const teamId = String(activity.channelData?.team?.aadGroupId ?? '').toLowerCase();
     const channelId = activity.channelData?.channel?.id;
     const messageId = activity.id;
@@ -360,7 +346,7 @@ export function installTeamsFiles(teamsAdapter: any, options: TeamsFilesOptions)
     const siteId = options.sites.get(teamId);
     const out: any[] = [];
     for (const att of message?.attachments ?? []) {
-      if (att?.contentType !== 'reference' || !ids.includes(att.id) || typeof att.contentUrl !== 'string') continue;
+      if (att?.contentType !== 'reference' || typeof att.contentUrl !== 'string') continue;
       const name = typeof att.name === 'string' && att.name ? att.name : 'file';
       const nameOnly = { contentType: FILE_DOWNLOAD_INFO, name, content: { fileType: fileType(name) } };
       if (!siteId) {
@@ -387,23 +373,33 @@ export function installTeamsFiles(teamsAdapter: any, options: TeamsFilesOptions)
     return out;
   }
 
+  // A refused lookup repeats on every channel message until the grant is in
+  // place; say so once an hour, not each time.
+  let lastDeniedWarning = 0;
+
   // Runs only for activities the Teams SDK has authenticated.
   const origHandleMessageActivity = teamsAdapter.handleMessageActivity?.bind(teamsAdapter);
   if (typeof origHandleMessageActivity === 'function') {
     teamsAdapter.handleMessageActivity = async (ctx: any) => {
       const activity = ctx?.activity;
-      const ids = activity?.conversation?.conversationType === 'channel' ? attachmentPlaceholderIds(activity) : [];
-      if (ids.length > 0) {
+      if (activity?.conversation?.conversationType === 'channel' && !activity.value?.actionId) {
         try {
-          const files = await channelFileAttachments(activity, ids, AbortSignal.timeout(INBOUND_LOOKUP_TIMEOUT_MS));
-          activity.attachments = [...(activity.attachments ?? []), ...files];
-          log.info('Teams channel files resolved', { count: files.length, placeholders: ids.length });
+          const files = await channelFileAttachments(activity, AbortSignal.timeout(INBOUND_LOOKUP_TIMEOUT_MS));
+          if (files.length > 0) {
+            activity.attachments = [...(activity.attachments ?? []), ...files];
+            log.info('Teams channel files resolved', { count: files.length });
+          }
           // eslint-disable-next-line no-catch-all/no-catch-all -- a failed lookup costs the files, never the message
         } catch (err) {
-          const hint = /HTTP 40[13]/.test(String((err as Error)?.message))
-            ? ' Reading channel messages needs the ChannelMessage.Read.Group RSC grant (full app package).'
-            : '';
-          log.warn(`Teams channel file lookup failed; the message goes on without its files.${hint}`, { err });
+          if (!/HTTP 40[13]/.test(String((err as Error)?.message))) {
+            log.warn('Teams channel file lookup failed; the message goes on without its files', { err });
+          } else if (Date.now() - lastDeniedWarning > 60 * 60 * 1000) {
+            lastDeniedWarning = Date.now();
+            log.warn(
+              'Teams channel files cannot reach the agent: reading channel messages needs the ChannelMessage.Read.Group RSC grant (full app package). Repeats at most hourly.',
+              { err },
+            );
+          }
         }
       }
       return origHandleMessageActivity(ctx);

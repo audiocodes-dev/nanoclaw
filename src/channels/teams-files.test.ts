@@ -4,7 +4,6 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  attachmentPlaceholderIds,
   driveRelativePath,
   installTeamsFiles,
   parseSitesConfig,
@@ -301,7 +300,13 @@ describe('inbound channel files', () => {
       id: '1797279260901',
       conversation: { conversationType: 'channel', id: '19:abc@thread.tacv2;messageid=1797278957841' },
       channelData: { team: { aadGroupId: TEAM.toUpperCase() }, channel: { id: '19:abc@thread.tacv2' } },
-      attachments: [{ contentType: 'text/html', content: '<p>@bot</p><attachment id="att-1"></attachment>' }],
+      // What Teams really sends for a channel post with a file: the text, no file.
+      attachments: [
+        {
+          contentType: 'text/html',
+          content: '<p><span itemtype="http://schema.skype.com/Mention">bot</span> see this</p>',
+        },
+      ],
       ...overrides,
     };
   }
@@ -335,14 +340,9 @@ describe('inbound channel files', () => {
   const message = {
     attachments: [
       { id: 'att-1', contentType: 'reference', contentUrl: FILE_URL, name: 'test.csv' },
-      { id: 'other', contentType: 'reference', contentUrl: FILE_URL, name: 'not-in-this-message.csv' },
+      { id: 'quote', contentType: 'messageReference', content: '{"messageId":"1"}' },
     ],
   };
-
-  it('finds the attachment placeholders in the HTML body', () => {
-    expect(attachmentPlaceholderIds(channelActivity())).toEqual(['att-1']);
-    expect(attachmentPlaceholderIds({ attachments: [{ contentType: 'text/html', content: '<p>hi</p>' }] })).toEqual([]);
-  });
 
   it("maps a file URL to its path in the site's library, and nothing outside it", () => {
     expect(driveRelativePath(FILE_URL, DRIVE)).toBe('Troubleshooting/test.csv');
@@ -410,20 +410,31 @@ describe('inbound channel files', () => {
     const { adapter, seen } = install(fetchImpl);
 
     await adapter.handleMessageActivity({ activity: channelActivity() });
+    await adapter.handleMessageActivity({ activity: channelActivity() });
 
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toHaveLength(1);
+    expect(seen[1]).toHaveLength(1);
+  });
+
+  it('leaves a channel message without files as it was', async () => {
+    const fetchImpl = graph({ [`/teams/`]: { attachments: [] } });
+    const { adapter, seen } = install(fetchImpl);
+
+    await adapter.handleMessageActivity({ activity: channelActivity() });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(seen[0]).toHaveLength(1);
   });
 
-  it('leaves DMs and messages without placeholders alone', async () => {
+  it('does not look up DMs or card actions', async () => {
     const fetchImpl = graph({});
     const { adapter, seen } = install(fetchImpl);
 
     await adapter.handleMessageActivity({
       activity: channelActivity({ conversation: { conversationType: 'personal', id: 'a:1' } }),
     });
-    await adapter.handleMessageActivity({
-      activity: channelActivity({ attachments: [{ contentType: 'text/html', content: '<p>hi</p>' }] }),
-    });
+    await adapter.handleMessageActivity({ activity: channelActivity({ value: { actionId: 'approve' } }) });
 
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(seen).toHaveLength(2);
